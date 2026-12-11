@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Aaryan’s Kitchen</title>
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#c9471f">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/kitchen-192.png">
+<link rel="apple-touch-icon" href="icons/kitchen-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Kitchen">
+<link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header><h1>🐷 Aaryan’s Kitchen</h1><button class="install go" hidden>Install</button></header>
+<main>
+  <section id="v-recipes"><p class="muted" id="hi"></p><div id="useSoon"></div><div class="grid" id="grid"></div></section>
+  <section id="v-questions" hidden></section>
+  <section id="v-pantry" hidden><div id="pantry"></div></section>
+  <section id="v-settings" hidden><h2>Settings</h2><div id="connect"></div></section>
+</main>
+<nav class="tabs">
+  <a href="#/" data-v="recipes"><b>🍳</b>Recipes</a>
+  <a href="#/questions" data-v="questions"><b>💬</b>Questions</a>
+  <a href="#/pantry" data-v="pantry"><b>🧺</b>Pantry</a>
+  <a href="#/settings" data-v="settings"><b>⚙️</b>Settings</a>
+</nav>
+<div id="viewer" hidden>
+  <div class="bar"><button class="ghost" id="vb">‹ Recipes</button><b id="vt"></b></div>
+  <div class="rv" id="rv"></div>
+  <div class="fab"><button id="help">🙋 I need help</button><button class="go" id="fin">✓ Done cooking</button></div>
+</div>
+<script src="core.js"></script>
+<script>
+let recipes = [], Q = { items: [] }, cur = null;
+const serv = r => store.get('serv.' + r.slug, r.servings || 1);
+
+/* ---------- recipes ---------- */
+function card(r) {
+  const s = stockFor(r, Pantry.data), fresh = r.added && daysTo(r.added) > -4 && !store.get('seen.' + r.slug);
+  const line = s.out.length ? `<span class="no">Need: ${esc(s.out.slice(0, 3).join(', '))}${s.out.length > 3 ? ` +${s.out.length - 3}` : ''}</span>`
+    : s.low.length ? `<span class="lo">Running low: ${esc(s.low.slice(0, 3).join(', '))}</span>`
+    : s.check.length ? `<span class="muted">Check pantry: ${s.check.length} item${s.check.length > 1 ? 's' : ''}</span>` : '<span class="ok">✓ You can cook this now</span>';
+  return `<button class="rc" data-slug="${esc(r.slug)}">${fresh ? '<span class="new">New</span>' : ''}<div class="em">${esc(r.emoji || '🍽️')}</div><div class="t">${esc(r.title)}</div><div class="s">${line}</div></button>`;
+}
+function renderGrid() {
+  $('#grid').innerHTML = recipes.length ? recipes.map(card).join('') : `<p class="muted">${GH.connected() ? 'No recipes yet. Anuja is cooking something up!' : ''}</p>`;
+  const soon = Pantry.data.items.filter(i => i.useBy && daysTo(i.useBy) <= 2 && i.status !== 'out');
+  $('#useSoon').innerHTML = soon.length ? `<a class="banner" style="display:block;color:inherit;text-decoration:none" href="#/pantry">⏳ Use soon: ${soon.map(i => esc(i.name)).join(', ')}</a>` : '';
+}
+$('#grid').onclick = e => { const b = e.target.closest('.rc'); if (b) location.hash = '#/r/' + b.dataset.slug; };
+
+function draw() {
+  const r = cur, done = new Set(store.get('done.' + r.slug, []));
+  renderRecipe($('#rv'), r, { pantry: Pantry.data, servings: serv(r), done,
+    onServ: n => { store.set('serv.' + r.slug, n); draw(); },
+    onStep: i => { done.has(i) ? done.delete(i) : done.add(i); store.set('done.' + r.slug, [...done]); draw(); },
+    onAsk: i => help(r, i) });
+}
+function openRecipe(slug) {
+  const r = recipes.find(x => x.slug === slug);
+  if (!r) { if (!openRecipe.tried) { openRecipe.tried = 1; refresh().then(() => { if (recipes.some(x => x.slug === slug)) openRecipe(slug); else location.hash = '#/'; openRecipe.tried = 0; }); } return; }
+  cur = r; store.set('seen.' + slug, 1);
+  $('#vt').textContent = r.title; $('#viewer').hidden = false; document.body.style.overflow = 'hidden';
+  draw(); $('#rv').scrollTop = 0; keepAwake(true);
+}
+function closeRecipe() { $('#viewer').hidden = true; cur = null; document.body.style.overflow = ''; closeSheet(); keepAwake(false); renderGrid(); }
+$('#vb').onclick = () => location.hash = '#/';
+$('#help').onclick = () => help(cur);
+$('#fin').onclick = () => finish(cur);
+setInterval(() => { if (!document.hidden && !$('#sheet')) refresh(); }, 60000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && cur) keepAwake(true); });
+
+/* ---------- questions ---------- */
+const where = q => { const r = recipes.find(x => x.slug === q.slug); return r ? r.title + (q.step != null ? ` · step ${q.step + 1}` : '') : 'General'; };
+function unseen() { return Q.items.filter(q => q.by !== 'anuja' && q.a && !q.seen); }
+function badge() { const n = unseen().length; const a = document.querySelector('[data-v=questions]'); a.querySelector('i') && a.querySelector('i').remove(); if (n) a.insertAdjacentHTML('beforeend', `<i>${n}</i>`); appBadge(n); }
+async function markSeen(list) {
+  const ids = new Set(list.map(q => q.id)); if (!ids.size) return;
+  list.forEach(q => q.seen = true); badge();
+  try { Q = await GH.updateJSON('questions.json', d => { (d.items || []).forEach(q => { if (ids.has(q.id)) q.seen = true; }); return d; }, 'Seen answers'); } catch (e) {}
+}
+async function ask(text, slug, step) {
+  const item = { id: uid(), by: 'aaryan', slug: slug || null, step: step ?? null, q: text, at: new Date().toISOString(), a: null, aAt: null, faq: null, seen: false };
+  Q = await GH.updateJSON('questions.json', d => { d = d || { items: [] }; d.items.push(item); return d; }, 'Question from Aaryan');
+  return item;
+}
+function askBox(slug, r, step) {
+  return `<div class="card"><b>Ask Anuja</b>
+    <textarea class="aq" rows="2" placeholder="Type your question" style="margin-top:6px"></textarea>
+    ${r ? `<select class="as" style="margin-top:6px"><option value="">About the whole recipe</option>${(r.steps || []).map((s, i) => `<option value="${i}" ${i === step ? 'selected' : ''}>Step ${i + 1}: ${esc(s.text.replace(/[{}]/g, '').slice(0, 40))}…</option>`).join('')}</select>` : ''}
+    <div class="row" style="margin-top:8px"><button class="go ab">Send to Anuja</button><span class="muted am"></span></div></div>`;
+}
+function wireAsk(root, slug, after) {
+  root.querySelector('.ab').onclick = async () => {
+    const t = root.querySelector('.aq').value.trim(); if (!t) return toast('Type your question first');
+    const sel = root.querySelector('.as'), step = sel && sel.value !== '' ? +sel.value : null;
+    root.querySelector('.ab').disabled = true; root.querySelector('.am').textContent = 'Sending…';
+    try { await ask(t, slug, step); root.querySelector('.aq').value = '';
+      root.querySelector('.am').innerHTML = `Sent ✓ <a href="${waLink('🐷 I asked a kitchen question: ' + t)}" target="_blank" rel="noopener">Nudge her on WhatsApp</a>`; after && after(); }
+    catch (e) { root.querySelector('.am').textContent = 'Couldn’t send. Check internet.'; }
+    root.querySelector('.ab').disabled = false;
+  };
+}
+function filterBox(root) { root.querySelector('.fq').oninput = e => { const t = e.target.value.toLowerCase(); root.querySelectorAll('.qa').forEach(d => d.hidden = !d.textContent.toLowerCase().includes(t)); }; }
+function help(r, step) {
+  const mine = Q.items.filter(q => q.by !== 'anuja' && q.slug === r.slug).reverse();
+  const rf = Q.items.filter(q => q.faq === 'recipe' && q.slug === r.slug && q.a), cf = Q.items.filter(q => q.faq === 'common' && q.a);
+  const s = sheet(`<div class="row"><h2 class="grow" style="margin:0">Help with ${esc(r.title)}</h2><button class="ghost" data-close>Close</button></div>
+    <input class="fq" type="search" placeholder="Search answers" style="margin-top:8px">
+    ${rf.length ? `<h2>Answers for this recipe</h2><div class="card">${qaHTML(rf)}</div>` : ''}
+    ${mine.length ? `<h2>Your questions</h2><div class="card">${qaHTML(mine.map(q => ({ ...q, where: q.step != null ? 'step ' + (q.step + 1) : '' })), { where: 1 })}</div>` : ''}
+    ${askBox(r.slug, r, step)}
+    ${cf.length ? `<h2>Common questions</h2><div class="card">${qaHTML(cf)}</div>` : ''}`);
+  filterBox(s); wireAsk(s, r.slug, () => help(r, step));
+  if (step != null) s.querySelector('.aq').focus();
+  markSeen(mine.filter(q => q.a && !q.seen));
+}
+function renderQuestions() {
+  const el = $('#v-questions'), mine = Q.items.filter(q => q.by !== 'anuja').reverse(), nu = mine.filter(q => q.a && !q.seen);
+  const cf = Q.items.filter(q => q.faq === 'common' && q.a);
+  const per = recipes.map(r => [r, Q.items.filter(q => q.faq === 'recipe' && q.slug === r.slug && q.a)]).filter(x => x[1].length);
+  el.innerHTML = `<input class="fq" type="search" placeholder="Search all answers" style="margin-top:8px">
+    ${nu.length ? `<h2>New answers 🎉</h2><div class="card">${qaHTML(nu.map(q => ({ ...q, where: where(q) })), { where: 1 })}</div>` : ''}
+    ${askBox(null)}
+    ${mine.length ? `<h2>Your questions</h2><div class="card">${qaHTML(mine.map(q => ({ ...q, where: where(q) })), { where: 1 })}</div>` : ''}
+    ${cf.length ? `<h2>Common questions</h2><div class="card">${qaHTML(cf)}</div>` : ''}
+    ${per.map(([r, l]) => `<h2>${esc(r.emoji || '')} ${esc(r.title)}</h2><div class="card">${qaHTML(l)}</div>`).join('')}`;
+  filterBox(el); wireAsk(el, null, renderQuestions); markSeen(nu);
+}
+
+/* ---------- done cooking ---------- */
+function finish(r) {
+  const k = serv(r) / (r.servings || 1);
+  const rows = (r.ingredients || []).filter(g => g.pantry !== false).map((g, idx) => {
+    const i = Pantry.find(g.name); if (!i) return '';
+    const tracked = i.qty != null, use = tracked ? convert(scaled(g, k), g.unit, i.unit || '') : null;
+    return `<div class="pi" data-n="${esc(i.name)}" data-tracked="${tracked ? 1 : ''}"><input type="checkbox" class="inc" ${g.optional ? '' : 'checked'} aria-label="Used ${esc(g.name)}" style="width:22px;height:22px">
+      <span class="n">${esc(g.name)}<span class="sub">${tracked ? `have ${esc(fmtAmt(i.qty, i.unit) || '0')}` : 'How much is left?'}</span></span>
+      ${tracked ? `<input type="number" inputmode="decimal" step="any" min="0" class="amt" style="width:80px" value="${use != null ? Math.round(use * 100) / 100 : ''}" placeholder="used"><span class="muted" style="width:44px">${esc(i.unit || 'pcs')}</span>`
+        : `<span class="seg">${['have', 'low', 'out'].map(s => `<button data-s="${s}" class="${(i.status === 'check' ? 'have' : i.status) === s ? 's-' + s : ''}">${s === 'have' ? 'Plenty' : s === 'low' ? 'Low' : 'Gone'}</button>`).join('')}</span>`}</div>`;
+  }).join('');
+  let stars = 0, photo = null;
+  const s = sheet(`<div class="row"><h2 class="grow" style="margin:0">🎉 ${esc(r.title)} done!</h2><button class="ghost" data-close>Close</button></div>
+    <div class="card"><b>Update the pantry</b><p class="muted" style="margin:2px 0 6px">Amounts are for ${serv(r)} serving${serv(r) > 1 ? 's' : ''}. Untick anything you didn’t use.</p>${rows || '<p class="muted">Nothing from the pantry.</p>'}</div>
+    <div class="card"><b>How did it turn out?</b><div class="stars">${[1, 2, 3, 4, 5].map(n => `<button data-n="${n}" aria-label="${n} stars">★</button>`).join('')}</div>
+      <textarea class="nt" rows="2" placeholder="A note for Anuja (optional)"></textarea>
+      <label class="btn" style="margin-top:8px">📷 Add a photo<input type="file" accept="image/*" class="ph" hidden></label> <span class="muted pn"></span></div>
+    <button class="go sv" style="width:100%;min-height:52px">Save</button>`);
+  s.querySelectorAll('.seg').forEach(g => g.onclick = e => { const b = e.target.closest('button'); if (!b) return; g.querySelectorAll('button').forEach(x => x.className = ''); b.className = 's-' + b.dataset.s; });
+  s.querySelector('.stars').onclick = e => { const b = e.target.closest('button'); if (!b) return; stars = +b.dataset.n; s.querySelectorAll('.stars button').forEach(x => x.classList.toggle('on', +x.dataset.n <= stars)); };
+  s.querySelector('.ph').onchange = e => { photo = e.target.files[0]; s.querySelector('.pn').textContent = photo ? '✓ photo added' : ''; };
+  s.querySelector('.sv').onclick = async () => {
+    const btn = s.querySelector('.sv'); btn.disabled = true; btn.textContent = 'Saving…';
+    const used = [];
+    s.querySelectorAll('.pi[data-n]').forEach(row => {
+      if (!row.querySelector('.inc').checked) return; const name = row.dataset.n;
+      if (row.dataset.tracked) { const a = parseFloat(row.querySelector('.amt').value); if (a > 0) { Pantry.change(name, -a, 'cooked ' + r.title); used.push(name); } }
+      else { const b = row.querySelector('.seg [class^=s-]'); if (b) Pantry.set(name, b.dataset.s); used.push(name); }
+    });
+    try {
+      let ph = null; if (photo) ph = (await uploadMedia(photo)).path;
+      const entry = { at: new Date().toISOString(), slug: r.slug, title: r.title, servings: serv(r), rating: stars || null, note: s.querySelector('.nt').value.trim(), photo: ph, used };
+      Pantry.log = await GH.updateJSON('log.json', d => { d = d || { cooked: [], used: [] }; d.cooked.push(entry); return d; }, 'Aaryan cooked ' + r.title);
+      store.set('done.' + r.slug, []); closeSheet(); toast('Saved! Anuja will see it in her diary 💌', 4000); draw();
+    } catch (e) { btn.disabled = false; btn.textContent = 'Save'; toast('Couldn’t save: ' + e.message, 5000); }
+  };
+}
+
+/* ---------- routing ---------- */
+function route() {
+  const [v, slug] = location.hash.replace(/^#\/?/, '').split('/');
+  if (v === 'r' && GH.connected()) { openRecipe(slug); return; }
+  if (!$('#viewer').hidden) closeRecipe();
+  let view = v || 'recipes'; if (!GH.connected()) view = 'settings';
+  ['recipes', 'questions', 'pantry', 'settings'].forEach(x => $('#v-' + x).hidden = x !== view);
+  document.querySelectorAll('nav.tabs a').forEach(a => a.classList.toggle('on', a.dataset.v === view));
+  if (view === 'pantry') Pantry.mount($('#pantry'), true);
+  if (view === 'questions') { renderQuestions(); refresh(); }
+  if (view === 'settings') mountConnect($('#connect'), 'aaryan', () => { refresh(); location.hash = '#/'; route(); });
+  if (view === 'recipes') renderGrid();
+  scrollTo(0, 0);
+}
+addEventListener('hashchange', route);
+function useCache() {
+  recipes = (store.get('cache.recipes.json', { recipes: [] }) || {}).recipes || [];
+  Pantry.data = store.get('cache.pantry.json', { items: [] }) || { items: [] };
+  Pantry.log = store.get('cache.log.json', { cooked: [], used: [] }) || { cooked: [], used: [] };
+  Q = store.get('cache.questions.json', { items: [] }) || { items: [] };
+}
+async function refresh() {
+  if (!GH.connected()) return;
+  const [r, p, q, l] = await Promise.all(['recipes.json', 'pantry.json', 'questions.json', 'log.json'].map(n => loadJSON(n, null)));
+  if (r) recipes = r.recipes || []; if (q) Q = q; if (l && !Pantry.logOps.length) Pantry.log = l; if (p && !Pantry.ops.length) Pantry.data = p;
+  Pantry.onChange = () => { renderGrid(); if (cur) draw(); };
+  badge(); if (cur) return draw();
+  const v = (location.hash.replace(/^#\/?/, '').split('/')[0]) || 'recipes';
+  if (v === 'recipes') renderGrid(); else if (v === 'pantry') Pantry.render(); else if (v === 'questions' && !$('#v-questions .aq:focus')) renderQuestions();
+}
+const hr = new Date().getHours();
+$('#hi').textContent = hr < 11 ? 'Good morning, Aaryan! Breakfast time? 🌅' : hr < 16 ? 'Lunch plans, Aaryan? 🍛' : hr < 21 ? 'What’s for dinner, Aaryan? 🌙' : 'Midnight snack, Aaryan? 🌌';
+useCache(); setupInstall($('.install')); Timers.draw(); route(); badge(); refresh();
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('#sheet')) refresh(); });
+</script>
+</body>
+</html>
